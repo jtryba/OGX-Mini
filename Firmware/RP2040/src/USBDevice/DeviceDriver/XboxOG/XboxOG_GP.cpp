@@ -3,6 +3,24 @@
 
 #include "USBDevice/DeviceDriver/XboxOG/tud_xid/tud_xid.h"
 #include "USBDevice/DeviceDriver/XboxOG/XboxOG_GP.h"
+namespace {
+
+static uint8_t xid_rumble16_to_uint8_preserve_nonzero(uint16_t value)
+{
+    if (value == 0)
+    {
+        return 0;
+    }
+
+    // Preserve tiny nonzero original-Xbox rumble commands.
+    // A plain value >> 8 maps 0x0001..0x00ff to 0, making short/weak
+    // game rumble impossible to recover later in the Bluetooth path.
+    const uint16_t rounded = static_cast<uint16_t>((value + 0x00ffu) >> 8);
+    return static_cast<uint8_t>(rounded > 0xffu ? 0xffu : rounded);
+}
+
+} // namespace
+
 
 void XboxOGDevice::initialize() 
 {
@@ -103,8 +121,8 @@ void XboxOGDevice::process(const uint8_t idx, Gamepad& gamepad)
     if (tud_xid::receive_report(0, reinterpret_cast<uint8_t*>(&out_report_), sizeof(XboxOG::GP::OutReport)))
     {
         Gamepad::PadOut gp_out;
-        gp_out.rumble_l = Scale::uint16_to_uint8(out_report_.rumble_l);
-        gp_out.rumble_r = Scale::uint16_to_uint8(out_report_.rumble_r);
+        gp_out.rumble_l = xid_rumble16_to_uint8_preserve_nonzero(out_report_.rumble_l);
+        gp_out.rumble_r = xid_rumble16_to_uint8_preserve_nonzero(out_report_.rumble_r);
         gamepad.set_pad_out(gp_out);
     }
 }

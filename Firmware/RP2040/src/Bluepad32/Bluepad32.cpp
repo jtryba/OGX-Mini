@@ -22,15 +22,14 @@ namespace bluepad32 {
 
 static constexpr uint32_t FEEDBACK_TIME_MS = 10;
 static constexpr uint32_t GENERIC_FEEDBACK_TIME_MS = 250;
-static constexpr uint16_t PS4_RUMBLE_COMMAND_TIME_MS = 1000;
-static constexpr uint32_t PS4_RUMBLE_REFRESH_TIME_MS = 500;
+static constexpr uint32_t BT_RUMBLE_STATE_REFRESH_TIME_MS = 30000;
 static constexpr uint32_t LED_CHECK_TIME_MS = 500;
 
 struct BTDevice {
     bool connected{false};
     Gamepad* gamepad{nullptr};
-    uint8_t last_rumble_l{0};
-    uint8_t last_rumble_r{0};
+    uint8_t last_rumble_l{0xff};
+    uint8_t last_rumble_r{0xff};
     uint32_t last_rumble_sent_ms{0};
     uint32_t last_generic_feedback_ms{0};
 };
@@ -54,15 +53,45 @@ bool any_connected()
 }
 
 //This solves a function pointer/crash issue with bluepad32
-void set_rumble(uni_hid_device_t* bp_device, uint16_t length, uint8_t rumble_l, uint8_t rumble_r)
+static bool set_rumble_state(uni_hid_device_t* bp_device, uint8_t rumble_l, uint8_t rumble_r)
 {
     switch (bp_device->controller_type)
     {
         case CONTROLLER_TYPE_XBoxOneController:
-            uni_hid_parser_xboxone_play_dual_rumble(bp_device, 0, length + 10, rumble_l, rumble_r);
-            break;
+            // Verified by hardware test: OGX left/right must be swapped for Xbox One BT.
+            return uni_hid_parser_xboxone_set_dual_rumble_state(bp_device, rumble_r, rumble_l);
+
+        case CONTROLLER_TYPE_PS4Controller:
+            // Verified by hardware test: OGX left/right must be swapped for DS4 BT.
+            return uni_hid_parser_ds4_set_dual_rumble_state(bp_device, rumble_r, rumble_l);
+
+        default:
+            return false;
+    }
+}
+
+static constexpr uint8_t BT_RUMBLE_MIN_ACTIVE = 32;
+
+static uint8_t map_bt_state_rumble(uint8_t value)
+{
+    if (value == 0)
+    {
+        return 0;
+    }
+
+    // Preserve the top end while lifting tiny nonzero OG Xbox rumble above
+    // the practical startup threshold of modern Bluetooth controller motors.
+    return static_cast<uint8_t>(
+        BT_RUMBLE_MIN_ACTIVE +
+        (((static_cast<uint16_t>(value) - 1) * (255 - BT_RUMBLE_MIN_ACTIVE)) / 254)
+    );
+}
+static void set_timed_rumble(uni_hid_device_t* bp_device, uint16_t length, uint8_t rumble_l, uint8_t rumble_r)
+{
+    switch (bp_device->controller_type)
+    {
         case CONTROLLER_TYPE_AndroidController:
-            if (bp_device->vendor_id == UNI_HID_PARSER_STADIA_VID && bp_device->product_id == UNI_HID_PARSER_STADIA_PID) 
+            if (bp_device->vendor_id == UNI_HID_PARSER_STADIA_VID && bp_device->product_id == UNI_HID_PARSER_STADIA_PID)
             {
                 uni_hid_parser_stadia_play_dual_rumble(bp_device, 0, length, rumble_l, rumble_r);
             }
@@ -72,9 +101,6 @@ void set_rumble(uni_hid_device_t* bp_device, uint16_t length, uint8_t rumble_l, 
             break;
         case CONTROLLER_TYPE_PS3Controller:
             uni_hid_parser_ds3_play_dual_rumble(bp_device, 0, length, rumble_l, rumble_r);
-            break;
-        case CONTROLLER_TYPE_PS4Controller:
-            uni_hid_parser_ds4_play_dual_rumble(bp_device, 0, length, rumble_r, rumble_l);
             break;
         case CONTROLLER_TYPE_PS5Controller:
             uni_hid_parser_ds5_play_dual_rumble(bp_device, 0, length, rumble_l, rumble_r);
@@ -90,6 +116,14 @@ void set_rumble(uni_hid_device_t* bp_device, uint16_t length, uint8_t rumble_l, 
         default:
             break;
     }
+}
+
+static void reset_bt_feedback_state(uint8_t idx)
+{
+    bt_devices_[idx].last_rumble_l = 0xff;
+    bt_devices_[idx].last_rumble_r = 0xff;
+    bt_devices_[idx].last_rumble_sent_ms = 0;
+    bt_devices_[idx].last_generic_feedback_ms = 0;
 }
 
 static void send_feedback_cb(btstack_timer_source *ts)
@@ -108,34 +142,37 @@ static void send_feedback_cb(btstack_timer_source *ts)
         }
 
         Gamepad::PadOut gp_out = bt_device.gamepad->peek_pad_out();
+        const bool active = (gp_out.rumble_l > 0) || (gp_out.rumble_r > 0);
 
-        if (bp_device->controller_type == CONTROLLER_TYPE_PS4Controller)
+        const bool state_supported =
+            (bp_device->controller_type == CONTROLLER_TYPE_XBoxOneController) ||
+            (bp_device->controller_type == CONTROLLER_TYPE_PS4Controller);
+
+        if (state_supported)
         {
-            const bool active = (gp_out.rumble_l > 0) || (gp_out.rumble_r > 0);
-            const bool changed = (gp_out.rumble_l != bt_device.last_rumble_l) ||
-                                 (gp_out.rumble_r != bt_device.last_rumble_r);
+            const uint8_t state_rumble_l = map_bt_state_rumble(gp_out.rumble_l);
+            const uint8_t state_rumble_r = map_bt_state_rumble(gp_out.rumble_r);
+
+            const bool changed = (state_rumble_l != bt_device.last_rumble_l) ||
+                                 (state_rumble_r != bt_device.last_rumble_r);
             const bool refresh_due = active &&
-                ((now - bt_device.last_rumble_sent_ms) >= PS4_RUMBLE_REFRESH_TIME_MS);
+                ((now - bt_device.last_rumble_sent_ms) >= BT_RUMBLE_STATE_REFRESH_TIME_MS);
 
             if (changed || refresh_due)
             {
-                set_rumble(
-                    bp_device,
-                    active ? PS4_RUMBLE_COMMAND_TIME_MS : 0,
-                    gp_out.rumble_l,
-                    gp_out.rumble_r
-                );
-
-                bt_device.last_rumble_l = gp_out.rumble_l;
-                bt_device.last_rumble_r = gp_out.rumble_r;
-                bt_device.last_rumble_sent_ms = now;
+                if (set_rumble_state(bp_device, state_rumble_l, state_rumble_r))
+                {
+                    bt_device.last_rumble_l = state_rumble_l;
+                    bt_device.last_rumble_r = state_rumble_r;
+                    bt_device.last_rumble_sent_ms = now;
+                }
             }
         }
         else if ((now - bt_device.last_generic_feedback_ms) >= GENERIC_FEEDBACK_TIME_MS)
         {
-            if (gp_out.rumble_l > 0 || gp_out.rumble_r > 0)
+            if (active)
             {
-                set_rumble(
+                set_timed_rumble(
                     bp_device,
                     static_cast<uint16_t>(GENERIC_FEEDBACK_TIME_MS),
                     gp_out.rumble_l,
@@ -150,6 +187,7 @@ static void send_feedback_cb(btstack_timer_source *ts)
     btstack_run_loop_set_timer(ts, FEEDBACK_TIME_MS);
     btstack_run_loop_add_timer(ts);
 }
+
 static void check_led_cb(btstack_timer_source *ts)
 {
     static bool led_state = false;
@@ -190,6 +228,7 @@ static void device_disconnected_cb(uni_hid_device_t* device) {
     }
 
     bt_devices_[idx].connected = false;
+    reset_bt_feedback_state(idx);
     bt_devices_[idx].gamepad->reset_pad_in();
 
     if (!led_timer_set_ && !any_connected()) {
@@ -212,6 +251,7 @@ static uni_error_t device_ready_cb(uni_hid_device_t* device) {
     }
 
     bt_devices_[idx].connected = true;
+    reset_bt_feedback_state(idx);
 
     if (led_timer_set_) {
         led_timer_set_ = false;
