@@ -20,12 +20,19 @@ static_assert((CONFIG_BLUEPAD32_MAX_DEVICES == MAX_GAMEPADS), "Mismatch between 
 
 namespace bluepad32 {
 
-static constexpr uint32_t FEEDBACK_TIME_MS = 250;
+static constexpr uint32_t FEEDBACK_TIME_MS = 10;
+static constexpr uint32_t GENERIC_FEEDBACK_TIME_MS = 250;
+static constexpr uint16_t PS4_RUMBLE_COMMAND_TIME_MS = 1000;
+static constexpr uint32_t PS4_RUMBLE_REFRESH_TIME_MS = 500;
 static constexpr uint32_t LED_CHECK_TIME_MS = 500;
 
 struct BTDevice {
     bool connected{false};
     Gamepad* gamepad{nullptr};
+    uint8_t last_rumble_l{0};
+    uint8_t last_rumble_r{0};
+    uint32_t last_rumble_sent_ms{0};
+    uint32_t last_generic_feedback_ms{0};
 };
 
 BTDevice bt_devices_[MAX_GAMEPADS];
@@ -67,7 +74,7 @@ void set_rumble(uni_hid_device_t* bp_device, uint16_t length, uint8_t rumble_l, 
             uni_hid_parser_ds3_play_dual_rumble(bp_device, 0, length, rumble_l, rumble_r);
             break;
         case CONTROLLER_TYPE_PS4Controller:
-            uni_hid_parser_ds4_play_dual_rumble(bp_device, 0, length, rumble_l, rumble_r);
+            uni_hid_parser_ds4_play_dual_rumble(bp_device, 0, length, rumble_r, rumble_l);
             break;
         case CONTROLLER_TYPE_PS5Controller:
             uni_hid_parser_ds5_play_dual_rumble(bp_device, 0, length, rumble_l, rumble_r);
@@ -87,27 +94,62 @@ void set_rumble(uni_hid_device_t* bp_device, uint16_t length, uint8_t rumble_l, 
 
 static void send_feedback_cb(btstack_timer_source *ts)
 {
+    const uint32_t now = btstack_run_loop_get_time_ms();
     uni_hid_device_t* bp_device = nullptr;
 
     for (uint8_t i = 0; i < MAX_GAMEPADS; ++i)
     {
-        if (!bt_devices_[i].connected || 
+        BTDevice& bt_device = bt_devices_[i];
+
+        if (!bt_device.connected ||
             !(bp_device = uni_hid_device_get_instance_for_idx(i)))
         {
             continue;
         }
 
-        Gamepad::PadOut gp_out = bt_devices_[i].gamepad->get_pad_out();
-        if (gp_out.rumble_l > 0 || gp_out.rumble_r > 0)
+        Gamepad::PadOut gp_out = bt_device.gamepad->get_pad_out();
+
+        if (bp_device->controller_type == CONTROLLER_TYPE_PS4Controller)
         {
-            set_rumble(bp_device, static_cast<uint16_t>(FEEDBACK_TIME_MS), gp_out.rumble_l, gp_out.rumble_r);
+            const bool active = (gp_out.rumble_l > 0) || (gp_out.rumble_r > 0);
+            const bool changed = (gp_out.rumble_l != bt_device.last_rumble_l) ||
+                                 (gp_out.rumble_r != bt_device.last_rumble_r);
+            const bool refresh_due = active &&
+                ((now - bt_device.last_rumble_sent_ms) >= PS4_RUMBLE_REFRESH_TIME_MS);
+
+            if (changed || refresh_due)
+            {
+                set_rumble(
+                    bp_device,
+                    active ? PS4_RUMBLE_COMMAND_TIME_MS : 0,
+                    gp_out.rumble_l,
+                    gp_out.rumble_r
+                );
+
+                bt_device.last_rumble_l = gp_out.rumble_l;
+                bt_device.last_rumble_r = gp_out.rumble_r;
+                bt_device.last_rumble_sent_ms = now;
+            }
+        }
+        else if ((now - bt_device.last_generic_feedback_ms) >= GENERIC_FEEDBACK_TIME_MS)
+        {
+            if (gp_out.rumble_l > 0 || gp_out.rumble_r > 0)
+            {
+                set_rumble(
+                    bp_device,
+                    static_cast<uint16_t>(GENERIC_FEEDBACK_TIME_MS),
+                    gp_out.rumble_l,
+                    gp_out.rumble_r
+                );
+            }
+
+            bt_device.last_generic_feedback_ms = now;
         }
     }
 
     btstack_run_loop_set_timer(ts, FEEDBACK_TIME_MS);
     btstack_run_loop_add_timer(ts);
 }
-
 static void check_led_cb(btstack_timer_source *ts)
 {
     static bool led_state = false;
