@@ -11,11 +11,12 @@ void XboxOGDevice::initialize()
 
     std::memset(&in_report_, 0, sizeof(XboxOG::GP::InReport));
     in_report_.report_len = sizeof(XboxOG::GP::InReport);
+    in_report_pending_ = false;
 }
 
 void XboxOGDevice::process(const uint8_t idx, Gamepad& gamepad)
 {
-    if (gamepad.new_pad_in())
+    if (!in_report_pending_ && gamepad.new_pad_in())
     {
         std::memset(&in_report_.buttons, 0, 8);
         Gamepad::PadIn gp_in = gamepad.get_pad_in();
@@ -86,9 +87,16 @@ void XboxOGDevice::process(const uint8_t idx, Gamepad& gamepad)
         {
             tud_remote_wakeup();
         }
-        if (tud_xid::send_report_ready(0))
+        in_report_pending_ = true;
+    }
+
+    // Keep a consumed gamepad state pending until TinyUSB actually accepts it.
+    // This prevents input from being lost when the XID IN endpoint is busy.
+    if (in_report_pending_ && tud_xid::send_report_ready(0))
+    {
+        if (tud_xid::send_report(0, reinterpret_cast<uint8_t*>(&in_report_), sizeof(XboxOG::GP::InReport)))
         {
-            tud_xid::send_report(0, reinterpret_cast<uint8_t*>(&in_report_), sizeof(XboxOG::GP::InReport));
+            in_report_pending_ = false;
         }
     }
 

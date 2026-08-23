@@ -1,6 +1,7 @@
 #include "tusb_option.h"
 #if (TUSB_OPT_DEVICE_ENABLED && CFG_TUD_XID)
 
+#include <algorithm>
 #include <cstring>
 
 #include "USBDevice/DeviceDriver/XboxOG/tud_xid/tud_xid.h"
@@ -36,6 +37,8 @@ struct Interface
 
     std::array<uint8_t, ENDPOINT_SIZE> ep_in_buffer;
     std::array<uint8_t, ENDPOINT_SIZE> ep_out_buffer;
+    bool ep_out_received{false};
+    uint16_t ep_out_received_bytes{0};
 
     Interface()
     {
@@ -231,11 +234,15 @@ static uint16_t xid_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, 
 
 static bool xid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes)
 {
-    // uint8_t index = get_idx_by_edpt(ep_addr);
+    uint8_t index = get_idx_by_edpt(ep_addr);
+    TU_VERIFY(index != 0xFF, true);
 
-    // TU_VERIFY(result == XFER_RESULT_SUCCESS, true);
-    // TU_VERIFY(index != 0xFF, true);
-    // TU_VERIFY(xferred_bytes < ENDPOINT_SIZE, true);
+    Interface &interface = interfaces_[index];
+    if (ep_addr == interface.ep_out && result == XFER_RESULT_SUCCESS)
+    {
+        interface.ep_out_received_bytes = static_cast<uint16_t>(std::min<uint32_t>(xferred_bytes, ENDPOINT_SIZE));
+        interface.ep_out_received = true;
+    }
 
     return true;
 }
@@ -402,15 +409,26 @@ bool receive_report(uint8_t index, uint8_t *report, uint16_t len)
     TU_VERIFY(interfaces_[index].ep_out != 0xFF);
     TU_VERIFY(len < ENDPOINT_SIZE);
 
-    uint16_t size = std::min(len, interfaces_[index].ep_out_size);
+    Interface &interface = interfaces_[index];
+    uint16_t size = std::min(len, interface.ep_out_size);
+    bool received = interface.ep_out_received;
 
-    if (tud_ready() && !usbd_edpt_busy(BOARD_TUD_RHPORT, interfaces_[index].ep_out))
+    if (received)
     {
-        usbd_edpt_xfer(BOARD_TUD_RHPORT, interfaces_[index].ep_out, interfaces_[index].ep_out_buffer.data(), size);
+        uint16_t received_size = std::min(size, interface.ep_out_received_bytes);
+        std::memcpy(report, interface.ep_out_buffer.data(), received_size);
+        interface.ep_out_received = false;
+        interface.ep_out_received_bytes = 0;
     }
 
-    std::memcpy(report, interfaces_[index].ep_out_buffer.data(), size);
-    return true;
+    // Keep the OUT endpoint armed, but only report success to the caller after
+    // the transfer callback confirms that a new packet actually completed.
+    if (tud_ready() && !usbd_edpt_busy(BOARD_TUD_RHPORT, interface.ep_out))
+    {
+        usbd_edpt_xfer(BOARD_TUD_RHPORT, interface.ep_out, interface.ep_out_buffer.data(), size);
+    }
+
+    return received;
 }
 
 bool xremote_rom_available()
@@ -474,7 +492,7 @@ bool duke_control_xfer(uint8_t rhport, uint8_t stage, tusb_control_request_t con
         if (stage == CONTROL_STAGE_SETUP)
         {
             TU_LOG1("Sending DUKE_CAPABILITIES_OUT\n");
-            tud_control_xfer(rhport, request, (void *)XboxOG::SB::XID_CAPABILITIES_OUT, sizeof(XboxOG::SB::XID_CAPABILITIES_OUT));
+            tud_control_xfer(rhport, request, (void *)XboxOG::GP::XID_CAPABILITIES_OUT, sizeof(XboxOG::GP::XID_CAPABILITIES_OUT));
         }
         return true;
     }
