@@ -165,6 +165,14 @@ public:
 
         return pad_out;
     }
+    inline PadOut peek_pad_out()
+    {
+        mutex_enter_blocking(&pad_out_mutex_);
+        PadOut pad_out = pad_out_;
+        mutex_exit(&pad_out_mutex_);
+
+        return pad_out;
+    }
 
     inline ChatpadIn get_chatpad_in()
     {

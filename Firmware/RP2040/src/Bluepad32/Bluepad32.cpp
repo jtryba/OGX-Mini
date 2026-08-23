@@ -107,7 +107,7 @@ static void send_feedback_cb(btstack_timer_source *ts)
             continue;
         }
 
-        Gamepad::PadOut gp_out = bt_device.gamepad->get_pad_out();
+        Gamepad::PadOut gp_out = bt_device.gamepad->peek_pad_out();
 
         if (bp_device->controller_type == CONTROLLER_TYPE_PS4Controller)
         {
